@@ -5,14 +5,16 @@
 
 Every tensor of SRC.gguf is copied as is, except blk.L.ffn_{gate,up,down}_exps.weight for the layers in the .nvq file:
 those become NVQ2 [K, M, E] plus a companion blk.L.ffn_X_exps.scale int8 [512, E] holding each expert's 16 codebooks.
-Metadata (all KV pairs) is copied byte for byte.
+Metadata (all KV pairs) is copied byte for byte. SRC may be any shard of a split GGUF: the output is one file
+(split.* keys dropped).
 
 NVQ2 block (256 weights, 70 bytes): fp16 d | 4 meta (lo nibble scale, hi nibble book) | 64 code bytes.
 A .nvq row (fp16 D | K/64 meta | K/4 codes) becomes K/256 blocks with d = D, meta[4b:4b+4], codes[64b:64b+64].
 """
-import sys, struct
+import os, sys, struct
 import numpy as np
-from gguf import GGUFReader
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gguf_io
 
 GGML_TYPE_I8, GGML_TYPE_NVQ2, QK = 24, 44, 256
 
@@ -31,6 +33,40 @@ def nvq_dir(path):
     return n_expert, out
 
 
+def tensor_index(path):
+    """Minimal GGUF v3 tensor directory reader that needs no type table (gguf-py rejects type 44).
+    -> (data_start, {name: (dims, ggml_type, rel_offset)})"""
+    f = open(path, 'rb')
+    rd = lambda fmt: struct.unpack('<' + fmt, f.read(struct.calcsize('<' + fmt)))
+    magic, ver, n_t, n_kv = rd('4sIQQ'); assert magic == b'GGUF' and ver == 3
+    scal = {0: 'B', 1: 'b', 2: 'H', 3: 'h', 4: 'I', 5: 'i', 6: 'f', 7: '?', 10: 'Q', 11: 'q', 12: 'd'}
+    def skip(t):
+        if t == 8:
+            f.seek(rd('Q')[0], 1)
+        elif t == 9:
+            at, n = rd('IQ')
+            if at in scal:
+                f.seek(struct.calcsize(scal[at]) * n, 1)
+            else:
+                for _ in range(n):
+                    skip(at)
+        else:
+            f.seek(struct.calcsize(scal[t]), 1)
+    align = 32
+    for _ in range(n_kv):
+        k = f.read(rd('Q')[0]).decode(); t = rd('I')[0]
+        if k == 'general.alignment' and t == 4:
+            align = rd('I')[0]
+        else:
+            skip(t)
+    out = {}
+    for _ in range(n_t):
+        nm = f.read(rd('Q')[0]).decode(); nd = rd('I')[0]
+        dims = list(rd(f'{nd}Q')); ty, off = rd('IQ'); out[nm] = (dims, ty, off)
+    start = (f.tell() + align - 1) // align * align
+    return start, out
+
+
 def to_blocks(blob, M, K):
     """blob: [E, 512 + M*rb] uint8 -> (books [E, 512] int8, blocks [E, M, K/256*70] uint8)"""
     E = blob.shape[0]; nch = K // 64; nb = K // QK; rb = 2 + nch + K // 4
@@ -43,36 +79,11 @@ def to_blocks(blob, M, K):
     return books, np.ascontiguousarray(blk).reshape(E, M, nb * 70)
 
 
-def main(src_path, nvq_path, out_path):
-    rd = GGUFReader(src_path)
+def main(src_path, nvq_path, out_path, quiet=False):
+    """src_path: a GGUF or any shard of a split GGUF (written out as one file, split.* keys dropped)."""
+    md = gguf_io.open_model(src_path)
     n_expert, nvq = nvq_dir(nvq_path)
-    align = 32
-    if 'general.alignment' in rd.fields:
-        align = int(rd.fields['general.alignment'].parts[-1][0])
-    kv_start = 24  # magic, version, n_tensors, n_kv
-    kv_end = rd.tensors[0].field.offset
-    raw = np.memmap(src_path, mode='r')
-    n_kv = struct.unpack_from('<Q', raw, 16)[0]
-
-    plan = []  # (name, dims, type, nbytes, writer)
-    for t in rd.tensors:
-        dims = [int(x) for x in t.shape]  # ggml order [ne0, ne1, ...]
-        if t.name in nvq:
-            M, K, off, bpe = nvq[t.name]
-            assert dims[:2] == [K, M] and dims[2] == n_expert, (t.name, dims, K, M, n_expert)
-            nbytes = n_expert * M * (K // QK) * 70
-            plan.append((t.name, dims, GGML_TYPE_NVQ2, nbytes, ('w', t.name)))
-            plan.append((t.name[:-len('weight')] + 'scale', [512, n_expert], GGML_TYPE_I8, 512 * n_expert, ('b', t.name)))
-        else:
-            plan.append((t.name, dims, int(t.tensor_type), int(t.n_bytes), ('c', t)))
-
-    pad = lambda n: (n + align - 1) // align * align
-    infos = bytearray(); off = 0
-    for name, dims, ty, nbytes, _ in plan:
-        nm = name.encode()
-        infos += struct.pack('<Q', len(nm)) + nm + struct.pack('<I', len(dims))
-        infos += struct.pack(f'<{len(dims)}Q', *dims) + struct.pack('<IQ', ty, off)
-        off = pad(off + nbytes)
+    n_kv, kv = gguf_io.kv_blob(md)
 
     cache = {}
     def blocks_of(name):
@@ -83,25 +94,27 @@ def main(src_path, nvq_path, out_path):
             cache[name] = to_blocks(blob, M, K)
         return cache[name]
 
-    with open(out_path, 'wb') as f:
-        f.write(struct.pack('<4sIQQ', b'GGUF', 3, len(plan), n_kv))
-        f.write(raw[kv_start:kv_end].tobytes())
-        f.write(infos)
-        f.write(b'\0' * (pad(f.tell()) - f.tell()))
-        base = f.tell()
-        for i, (name, dims, ty, nbytes, (kind, ref)) in enumerate(plan):
-            if kind == 'c':
-                data = np.asarray(ref.data).view(np.uint8).reshape(-1)
-            elif kind == 'b':
-                data = blocks_of(ref)[0].view(np.uint8).reshape(-1)
-            else:
-                data = blocks_of(ref)[1].reshape(-1)
-            assert data.nbytes == nbytes, (name, data.nbytes, nbytes)
-            f.write(data.tobytes())
-            f.write(b'\0' * (pad(f.tell() - base) - (f.tell() - base)))
-            if kind != 'c':
-                print(f'{name}: {"nvq2" if kind == "w" else "books"} {dims} {nbytes / 2**20:.1f} MiB', flush=True)
-    print('wrote', out_path)
+    plan = []  # (name, dims, type, nbytes, get_bytes)
+    for t in md.tensors:
+        dims = [int(x) for x in t.shape]  # ggml order [ne0, ne1, ...]
+        if t.name in nvq:
+            M, K, off, bpe = nvq[t.name]
+            assert dims[:2] == [K, M] and dims[2] == n_expert, (t.name, dims, K, M, n_expert)
+            nm = t.name
+            plan.append((nm, dims, GGML_TYPE_NVQ2, n_expert * M * (K // QK) * 70,
+                         lambda nm=nm: blocks_of(nm)[1].reshape(-1)))
+            plan.append((nm[:-len('weight')] + 'scale', [512, n_expert], GGML_TYPE_I8, 512 * n_expert,
+                         lambda nm=nm: blocks_of(nm)[0].view(np.uint8).reshape(-1)))
+        else:
+            plan.append((t.name, dims, int(t.tensor_type), int(t.n_bytes),
+                         lambda t=t: np.asarray(t.data).view(np.uint8).reshape(-1)))
+
+    def log(name, dims, ty, nbytes):
+        if ty in (GGML_TYPE_NVQ2, GGML_TYPE_I8) and name.endswith(('_exps.weight', '_exps.scale')) and not quiet:
+            print(f'{name}: {"nvq2" if ty == GGML_TYPE_NVQ2 else "books"} {dims} {nbytes / 2**20:.1f} MiB', flush=True)
+    gguf_io.write_gguf(out_path, n_kv, kv, plan, md.alignment, log)
+    if not quiet:
+        print('wrote', out_path)
 
 
 if __name__ == '__main__':
