@@ -5,6 +5,11 @@
 //   POST /v1/chat/completions  {messages, stream, max_tokens, temperature, top_p, top_k, min_p, repeat_penalty, repeat_last_n, seed}  -> OpenAI SSE chunks (+ usage, timings)
 // Also: GET / (debug chat page), POST /chat?max=N (raw token ids, debug page), POST /unload.
 // The server applies the Qwen4 chat template and does the byte-level BPE itself (DIR/vocab.txt, DIR/merges.txt).
+// OGAI-E pack mode (desktop, OGAD): nordchat -m PACK [--host H] [--port P] [-c CTX] [-t N] [any other llama-server flag]
+//   PACK is the pack folder, its manifest.json or any file in it. The engine (NORD_BIN, else "nord" beside nordchat) runs
+//   resident with arguments built from manifest.json (pack.c); the tokenizer comes from the pack's GGUF; state goes to
+//   NORDCHAT_STATE or ~/.cache/ogai-e. Same flags as llama-server, so OGAD launches it the same way.
+//   Host build: gcc -O2 -o nordchat nordchat.c -lpthread -lm
 // Engine modes:
 //   resident (DIR/serve exists and nord knows --serve): one engine process kept loaded; protocol on its stdin/stdout:
 //     -> G <max> <n> ids...   <- P <n> <reused> <prefill_s> / T ids... (per pass) / D <n> <s> <passes> <drafted> <accepted>
@@ -30,6 +35,8 @@
 #define MODEL_ID "qwen4-35b-a3b-nord"
 static int n_ctx = 32768;   // tokens per conversation: -c/--ctx N, start with the --ctx the engine runs with (chat.sh passes CTX from engine.args)
 static const char *dir = "/data/local/tmp/chat";
+static const char *pack_path = NULL;   // -m: an OGAI-E pack (manifest.json); engine and tokenizer come from it
+static int n_threads = 0;               // -t: engine threads (0 = engine default)
 static pid_t res_pid = 0; static int res_in = -1; static FILE *res_out = NULL;
 static pthread_mutex_t eng_mu = PTHREAD_MUTEX_INITIALIZER;
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
@@ -51,8 +58,9 @@ static char **load_lines(const char *name, int *n) {
     *n = k; return l;
 }
 static char b2u[256][3]; static int u2b[512];                    // GPT-2 byte <-> unicode (all cps < 324)
+static char **tok_source(const char *file, const char *gguf_key, int *n);   // the pack's GGUF, else DIR/<file>
 static void tok_init(void) {
-    vtok = load_lines("vocab.txt", &nvocab); mstr = load_lines("merges.txt", &nmerge);
+    vtok = tok_source("vocab.txt", "tokenizer.ggml.tokens", &nvocab); mstr = tok_source("merges.txt", "tokenizer.ggml.merges", &nmerge);
     for (vhn = 1; vhn < nvocab * 2; vhn <<= 1); vh = malloc(4 * vhn); memset(vh, 0xff, 4 * vhn); for (int i = 0; i < nvocab; i++) hput(vh, vhn, vtok, i);
     for (mhn = 1; mhn < nmerge * 2; mhn <<= 1); mh = malloc(4 * mhn); memset(mh, 0xff, 4 * mhn); for (int i = 0; i < nmerge; i++) hput(mh, mhn, mstr, i);
     int n = 0; for (int i = 0; i < 512; i++) u2b[i] = -1;
@@ -178,6 +186,12 @@ static J *jparse(const char **pp) {
 }
 static J *jget(J *o, const char *k) { if (!o || o->type != 5) return NULL; for (J *c = o->kid; c; c = c->next) if (c->key && !strcmp(c->key, k)) return c; return NULL; }
 static void jfree(J *j) { while (j) { J *n = j->next; jfree(j->kid); free(j->s); free(j->key); free(j); j = n; } }
+#include "pack.c"
+static Pack pack;
+static char **tok_source(const char *file, const char *gguf_key, int *n) {
+    if (!pack_path) return load_lines(file, n);
+    char **l = pack_gguf_strings(pack.trunk, gguf_key, n); if (!l) exit(1); return l;
+}
 static void jesc(char *o, size_t cap, const unsigned char *s, int n) {   // JSON-escape bytes into o
     size_t k = 0;
     for (int i = 0; i < n && k + 8 < cap; i++) {
@@ -239,7 +253,8 @@ static void send_file(int fd, const char *name, const char *type, int gz) {
 
 // ---------------------------------------------------------------- engine
 typedef struct { int start, nx, ny; unsigned long long key; char path[512]; double enc_s; int cached; } Img;   // a picture in the prompt (see images below)
-static int has_serve(void) {   // resident mode only if asked for (DIR/serve) and the binary knows --serve
+static int has_serve(void) {   // resident mode only if asked for (DIR/serve) and the binary knows --serve; always for a pack
+    if (pack_path) return 1;
     char p[512]; snprintf(p, sizeof p, "%s/serve", dir); if (access(p, F_OK)) return 0;
     const char *nb = getenv("NORD_BIN"); FILE *f = fopen(nb ? nb : "/data/local/tmp/nord/nord", "rb"); if (!f) return 0;
     static char buf[1 << 20]; size_t n = fread(buf, 1, sizeof buf, f); fclose(f);
@@ -278,7 +293,7 @@ static int engine_run(Run *r, const int *ids, int n, int max, const Img *img, in
             res_kill(); r->on_status(r->u, "loading the model (resident engine)");
             char sh[32], scr[512]; strcpy(sh, shell()); snprintf(scr, sizeof scr, "%s/engine.sh", dir);
             char *argv[] = { sh, scr, "--serve", NULL }; int of; double t0 = now();
-            res_pid = spawn(argv, &res_in, &of); res_out = fdopen(of, "r");
+            res_pid = spawn(pack_path ? pack.argv : argv, &res_in, &of); res_out = fdopen(of, "r");
             while (fgets(line, sizeof line, res_out)) { line[strcspn(line, "\n")] = 0; if (line[0] == 'R' && line[1] == ' ') break; if (line[0] == 'E' && line[1] == ' ') snprintf(r->err, sizeof r->err, "%s", line + 2); }
             r->load_s = now() - t0;
             if (feof(res_out)) { if (!r->err[0]) snprintf(r->err, sizeof r->err, "engine exited while loading"); res_kill(); return -1; }
@@ -742,6 +757,26 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-d")) dir = argv[++i];
         else if ((!strcmp(argv[i], "-c") || !strcmp(argv[i], "--ctx")) && i + 1 < argc) { n_ctx = atoi(argv[++i]); if (n_ctx < 512) { fprintf(stderr, "--ctx %d: need at least 512\n", n_ctx); return 1; } }
         else if (!strcmp(argv[i], "--encode")) test = argv[++i];   // tokenizer check: print ids for a text
+        // llama-server's flags, so OGAD launches OGAI-E exactly as it launches llama-server
+        else if (!strcmp(argv[i], "-m") && i + 1 < argc) pack_path = argv[++i];
+        else if (!strcmp(argv[i], "--port") && i + 1 < argc) ports = argv[++i];
+        else if (!strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
+        else if ((!strcmp(argv[i], "-t") || !strcmp(argv[i], "--threads")) && i + 1 < argc) n_threads = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--mmproj") && i + 1 < argc) setenv("NORDVIS_MMPROJ", argv[++i], 1);
+        else if (argv[i][0] == '-' && i + 1 < argc && (argv[i + 1][0] != '-' || (argv[i + 1][1] >= '0' && argv[i + 1][1] <= '9'))) i++;   // other llama-server flag + value: not ours
+    }
+    if (pack_path) {   // engine binary: NORD_BIN, else "nord" next to this executable
+        char bin[600]; const char *nb = getenv("NORD_BIN");
+        if (nb) snprintf(bin, sizeof bin, "%s", nb);
+        else { ssize_t k = readlink("/proc/self/exe", bin, sizeof bin - 8); if (k < 0) k = 0; bin[k] = 0; char *s = strrchr(bin, '/'); snprintf(s ? s + 1 : bin, 8, "nord"); }
+        if (pack_load(&pack, pack_path, bin, n_threads, n_ctx)) return 1;
+        // state (picture cache, request log) goes to a cache folder, never into the pack: NORDCHAT_STATE, else XDG cache
+        static char st[600]; const char *e = getenv("NORDCHAT_STATE"), *xc = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
+        if (e) snprintf(st, sizeof st, "%s", e);
+        else if (xc) snprintf(st, sizeof st, "%s/ogai-e", xc);
+        else snprintf(st, sizeof st, "%s/.cache/ogai-e", home ? home : "/tmp");
+        { char mk[620]; snprintf(mk, sizeof mk, "%s", st); for (char *q = mk + 1; *q; q++) if (*q == '/') { *q = 0; mkdir(mk, 0755); *q = '/'; } mkdir(mk, 0755); }
+        dir = st;
     }
     signal(SIGPIPE, SIG_IGN);
     tok_init();
