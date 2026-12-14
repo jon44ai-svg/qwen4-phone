@@ -8,8 +8,18 @@
 #include <arm_neon.h>
 #endif
 #include <stdlib.h>
+#if defined(__AVX2__) && !defined(__aarch64__)
+#define NORD_AVX2 1   // kernels_avx2.c: the x86 backend
+void mm_x4_avx2(const Mat *m, const Act *x, float *y, int ldy, float scale, int r0, int r1);
+void mm_q4s_avx2(const Mat *m, const Act *x, float *y, int ldy, float scale, int r0, int r1);
+void mm_q8s_avx2(const Mat *m, const Act *x, float *y, int ldy, float scale, int r0, int r1);
+void nvq2_row_avx2(const Mat *m, const Act *x, float *y, int ldy, float scale, int r);
+#else
+#define NORD_AVX2 0
+#endif
 #include "../nvqb/nvqb_kernel.c"   // nvq2_rows_batch: batched NVQ2 experts (decode once per tile of tokens)
 
+static int nord_generic(void) { static int v = -1; if (v < 0) v = getenv("NORD_GENERIC") != NULL; return v; }   // force the portable C kernels (checks)
 static int nvq_old(void) { static int v = -1; if (v < 0) v = getenv("NORD_NVQ_OLD") != NULL; return v; }
 int mat_act_type(const Mat *m) {
     switch (m->fmt) {
@@ -757,9 +767,15 @@ void mat_mul_rows(const Mat *m, const Act *x, float *y, int ldy, float scale, in
 #if defined(__aarch64__)
         case NF_Q8S: mm_q8s(m, x, y, ldy, scale, r0, r1); return;
 #else
-        case NF_Q8S: mm_q8s_generic(m, x, y, ldy, scale, r0, r1); return;
+        case NF_Q8S: if (NORD_AVX2 && !nord_generic()) mm_q8s_avx2(m, x, y, ldy, scale, r0, r1); else mm_q8s_generic(m, x, y, ldy, scale, r0, r1); return;
 #endif
         case NF_NVQ2: if (nvq_old()) mm_nvq2(m, x, y, ldy, scale, r0, r1); else nvq2_rows_batch(m, x, y, ldy, scale, r0, r1); return;
+#if NORD_AVX2
+        case NF_Q4S: case NF_Q4SA: case NF_Q4T: case NF_Q4TA: if (!nord_generic()) { mm_q4s_avx2(m, x, y, ldy, scale, r0, r1); return; } break;
+#endif
+        default: break;
+    }
+    switch (m->fmt) {
         case NF_Q4S: case NF_Q4SA: mm_q4s(m, x, y, ldy, scale, r0, r1); return;
         case NF_Q4T: case NF_Q4TA: mm_q4t(m, x, y, ldy, scale, r0, r1); return;
         case NF_F32: mm_f32(m, x, y, ldy, scale, r0, r1); return;
@@ -769,7 +785,8 @@ void mat_mul_rows(const Mat *m, const Act *x, float *y, int ldy, float scale, in
         case NF_IQ4X4: mm_iq4x4(m, x, y, ldy, scale, r0, r1); return;
         case NF_Q41X4: mm_q41x4(m, x, y, ldy, scale, r0, r1); return;
 #else
-        case NF_Q8X4: case NF_Q4X4: case NF_Q41X4: case NF_IQ4X4: mm_x4_generic(m, x, y, ldy, scale, r0, r1); return;
+        case NF_Q8X4: case NF_Q4X4: case NF_IQ4X4: if (NORD_AVX2 && !nord_generic()) mm_x4_avx2(m, x, y, ldy, scale, r0, r1); else mm_x4_generic(m, x, y, ldy, scale, r0, r1); return;
+        case NF_Q41X4: mm_x4_generic(m, x, y, ldy, scale, r0, r1); return;
 #endif
         default: mm_iq(m, x, y, ldy, scale, r0, r1); return;
     }

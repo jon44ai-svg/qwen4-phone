@@ -19,6 +19,7 @@
 #include "../nord/nord.h"
 #include <stdint.h>
 #include <string.h>
+#include <stdlib.h>
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #define NVQB_SIMD 1
@@ -336,6 +337,9 @@ static int nvqb_lane_min = 3;   // N at which the lane path takes over (tunable 
 
 void nvq2_rows_batch(const Mat *m, const Act *x, float *y, int ldy, float scale, int r0, int r1) {
     const int N = x->N; int r4 = r0 + ((r1 - r0) & ~3); (void)N;
+#if NORD_AVX2
+    if (!getenv("NORD_GENERIC")) { for (int r = r0; r < r1; r++) nvq2_row_avx2(m, x, y, ldy, scale, r); return; }
+#endif
     if (!NVQB_SIMD || (r0 & 3)) { for (int r = r0; r < r1; r++) nvqb_row_scalar(m, x, y, ldy, scale, r); return; }
 #if NVQB_SIMD
     if (N >= nvqb_lane_min) { if (nvqb_lanev == 3) nvqb_lane3(m, x, y, ldy, scale, r0, r4); else if (nvqb_lanev == 2) nvqb_lane2(m, x, y, ldy, scale, r0, r4); else nvqb_lane(m, x, y, ldy, scale, r0, r4); }

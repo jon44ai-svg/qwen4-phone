@@ -11,3 +11,4 @@ calib/mix/codechat.txt
 *.bin
 *.pt
 nord/tests/sample_test
+nord/tests/kernels_test
