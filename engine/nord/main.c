@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #include "nord.h"
 #include "draft.h"
+#include "sample.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -246,8 +247,15 @@ int main(int argc, char **argv) {
         Snap *sn[2] = { &ps, &ss };
         int caps[2] = { ctx, SNAPMAX };
         for (int k = 0; k < 2; k++) sn[k]->cap = caps[k];
+        Sampler smp; sampler_init(&smp);   // greedy until an S line asks otherwise
         printf("R %d\n", V); fflush(stdout);
         while (getline(&line, &linecap, stdin) > 0) {
+            if (line[0] == 'S' && line[1] == ' ') {   // sampling for the next G: S <temp> <top_p> <top_k> <min_p> <rep_pen> <rep_last> <seed>
+                Sampler t; sampler_init(&t); unsigned long long seed = 0;
+                int got = sscanf(line + 2, "%f %f %d %f %f %d %llu", &t.temp, &t.top_p, &t.top_k, &t.min_p, &t.rep_pen, &t.rep_last, &seed);
+                if (got >= 1) { if (got >= 7) sampler_seed(&t, seed); smp = t; }
+                continue;
+            }
             if (line[0] == 'I' && line[1] == ' ') {   // image for the next G: I <start> <nx> <ny> <key hex> <file>
                 NordImg g = { 0 }; char path[1024], err[300] = ""; unsigned long long key = 0;
                 if (n_img_pend < NORD_MAXIMG && sscanf(line + 2, "%d %d %d %llx %1023s", &g.start, &g.nx, &g.ny, &key, path) == 5 && g.nx > 0 && g.ny > 0) {
@@ -322,7 +330,7 @@ int main(int argc, char **argv) {
             }
             memcpy(ctxt, in, (size_t)n * 4); len = n; memcpy(prev_img, nord_img, sizeof(NordImg) * nord_nimg); prev_nimg = nord_nimg;
             double tpre = now_sec() - tp;   // target prefill (incl. snapshot copies): the first token is known now
-            int tok = argmax(logits, V), ngot = 1, passes = 0, drafted = 0, accepted = 0;
+            int tok = sample_token(&smp, logits, V, in, n), ngot = 1, passes = 0, drafted = 0, accepted = 0;
             ctxt[len++] = tok; printf("P %d %d %.2f\n", n, keep, tpre); printf("T %d\n", tok); fflush(stdout);
             double tx = now_sec();
             if (dm) drafter_mtp_prefill(dm, in, n);   // MTP catch-up after the first token is out
@@ -339,10 +347,11 @@ int main(int argc, char **argv) {
                 if (st->n_past < kv_clean) kv_clean = st->n_past;
                 st->spec = nd > 0; forward(&m, st, vin, nd + 1, logits, nd > 0); st->spec = 0;
                 int a = 0;
-                for (int i = 0; i <= nd; i++) {
-                    int p = argmax(logits + (size_t)i * V, V); a = i + 1;
-                    ctxt[len++] = p; ngot++; tok = p;
-                    if (i < nd && p == draft[i]) { accepted++; if (p == stop || ngot >= max) break; continue; }
+                for (int i = 0; i <= nd; i++) {   // greedy: argmax; sampled: exact speculative sampling (sample.h)
+                    int ok = 0, p = i < nd ? sample_verify(&smp, logits + (size_t)i * V, V, ctxt, len, draft[i], &ok)
+                                           : sample_token(&smp, logits + (size_t)i * V, V, ctxt, len);
+                    a = i + 1; ctxt[len++] = p; ngot++; tok = p;
+                    if (ok) { accepted++; if (p == stop || ngot >= max) break; continue; }
                     break;
                 }
                 drafted += nd;

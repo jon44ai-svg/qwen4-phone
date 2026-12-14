@@ -2,7 +2,7 @@
 //   nordchat [-p 8080] [-d /data/local/tmp/chat]
 // Off Grid AI (and any OpenAI client) talks to it as a remote server:
 //   GET  /v1/models, /props (llama.cpp-style capabilities), /health
-//   POST /v1/chat/completions  {messages, stream, max_tokens}  -> OpenAI SSE chunks (+ usage, timings)
+//   POST /v1/chat/completions  {messages, stream, max_tokens, temperature, top_p, top_k, min_p, repeat_penalty, repeat_last_n, seed}  -> OpenAI SSE chunks (+ usage, timings)
 // Also: GET / (debug chat page), POST /chat?max=N (raw token ids, debug page), POST /unload.
 // The server applies the Qwen4 chat template and does the byte-level BPE itself (DIR/vocab.txt, DIR/merges.txt).
 // Engine modes:
@@ -269,7 +269,7 @@ static const char *shell(void) { return access("/system/bin/sh", X_OK) ? "/bin/s
 // Run the engine on ids[0..n). Callbacks: on_line(raw line) for status, on_toks(ids, k) per pass.
 // Returns 0 ok, -1 engine error (msg in err), -2 client gone.
 typedef struct { int fd; int (*on_toks)(void *, const int *, int); int (*on_status)(void *, const char *); int (*on_prefill)(void *, int, int, double); void *u;
-                 int ngen, passes, drafted, accepted, n_reused; double prefill_s, decode_s, load_s; char err[256]; } Run;
+                 int ngen, passes, drafted, accepted, n_reused; double prefill_s, decode_s, load_s; char err[256];  char samp[200];   /* "S ..." line for the engine (sampling), empty = greedy */} Run;
 static int parse_ids(const char *s, int *out, int max) { int n = 0; char *e; while (*s && n < max) { long v = strtol(s, &e, 10); if (e == s) { s++; continue; } out[n++] = v; s = e; } return n; }
 static int engine_run(Run *r, const int *ids, int n, int max, const Img *img, int nimg) {
     char line[65536]; int gone = 0;
@@ -283,8 +283,9 @@ static int engine_run(Run *r, const int *ids, int n, int max, const Img *img, in
             r->load_s = now() - t0;
             if (feof(res_out)) { if (!r->err[0]) snprintf(r->err, sizeof r->err, "engine exited while loading"); res_kill(); return -1; }
         }
-        char *req = malloc(n * 8 + 64 + nimg * 700); int o = 0;
+        char *req = malloc(n * 8 + 64 + nimg * 700 + 256); int o = 0;
         for (int k = 0; k < nimg; k++) o += sprintf(req + o, "I %d %d %d %016llx %s\n", img[k].start, img[k].nx, img[k].ny, img[k].key, img[k].path);
+        if (r->samp[0]) o += sprintf(req + o, "%s\n", r->samp);
         o += sprintf(req + o, "G %d %d", max, n); for (int i = 0; i < n; i++) o += sprintf(req + o, " %d", ids[i]); req[o++] = '\n';
         if (wall(res_in, req, o)) { free(req); res_kill(); snprintf(r->err, sizeof r->err, "engine pipe closed"); return -1; }
         free(req); wcast_ids('Q', ids, n);
@@ -602,6 +603,12 @@ static void chat_completions(int fd, const char *body) {
     if (max < 1) { pthread_mutex_unlock(&eng_mu); char e[160]; snprintf(e, sizeof e, "{\"error\":{\"message\":\"conversation is longer than the %d-token context\"}}", n_ctx); respond(fd, 400, "application/json", e); free(ids); jfree(req); return; }
     Oai o = { .fd = fd, .stream = stream, .acap = 1024, .created = time(NULL), .t0 = now() }; o.all = malloc(o.acap); o.all[0] = 0; o.gen = malloc(4 * (max + 64));
     Run r = { .fd = fd, .on_toks = oai_toks, .on_status = oai_status, .u = &o };
+    {   // OpenAI / llama.cpp sampling fields -> one engine S line; none given = greedy, as before
+        static const char *key[] = { "temperature", "top_p", "top_k", "min_p", "repeat_penalty", "repeat_last_n", "seed" };
+        double v[7] = { 0, 1, 0, 0, 1, 64, 0 }; int any = 0, seeded = 0;
+        for (int k = 0; k < 7; k++) { J *x = jget(req, key[k]); if (x && x->type == 2) { v[k] = x->num; any |= k < 5; seeded |= k == 6; } }
+        if (any && v[0] > 0) snprintf(r.samp, sizeof r.samp, seeded ? "S %g %g %d %g %g %d %llu" : "S %g %g %d %g %g %d", v[0], v[1], (int)v[2], v[3], v[4], (int)v[5], (unsigned long long)v[6]);
+    }
     if (stream) wstr(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
     int rc = engine_run(&r, ids, n, max, img, nimg);
     pthread_mutex_unlock(&eng_mu);
@@ -697,7 +704,7 @@ static void *handle(void *arg) {
     fprintf(stderr, "%s %s\n", meth, full);
     if (!strcmp(meth, "GET") && (!strcmp(path, "/v1/models") || !strcmp(path, "/models")))
     { char j[700]; snprintf(j, sizeof j, "{\"object\":\"list\",\"data\":[{\"id\":\"" MODEL_ID "\",\"object\":\"model\",\"created\":0,\"owned_by\":\"nord\",\"name\":\"Qwen4 35B-A3B (nord, on-device)\","
-                "\"context_length\":%d,\"architecture\":{\"input_modalities\":[\"text\",\"image\"],\"output_modalities\":[\"text\"]},\"supported_parameters\":[\"max_tokens\",\"tools\",\"tool_choice\"]}]}", n_ctx); respond(c, 200, "application/json", j); }
+                "\"context_length\":%d,\"architecture\":{\"input_modalities\":[\"text\",\"image\"],\"output_modalities\":[\"text\"]},\"supported_parameters\":[\"max_tokens\",\"tools\",\"tool_choice\",\"temperature\",\"top_p\",\"top_k\",\"min_p\",\"repeat_penalty\",\"repeat_last_n\",\"seed\"]}]}", n_ctx); respond(c, 200, "application/json", j); }
     else if (!strcmp(meth, "GET") && !strcmp(path, "/props"))
     { char j[700]; snprintf(j, sizeof j, "{\"model_path\":\"nord-v0-e192.gguf\",\"modalities\":{\"vision\":true,\"audio\":false},\"chat_template_caps\":{\"supports_tools\":true,\"supports_preserve_reasoning\":false},"
                 "\"default_generation_settings\":{\"n_ctx\":%d,\"params\":{\"reasoning_format\":\"none\"}},\"chat_template\":\"\",\"total_slots\":1,\"build_info\":\"nord\"}", n_ctx); respond(c, 200, "application/json", j); }
