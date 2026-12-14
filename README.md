@@ -44,6 +44,10 @@ You'll need:
 
 The model files come ready-made, and how we built them is in [PIPELINE.md](docs/PIPELINE.md) if you want to rebuild them.
 
+## Run it on a desktop
+
+A standard GGUF for LM Studio, Ollama or any llama.cpp app: see [docs/GGUF.md](docs/GGUF.md) (unfinished results).
+
 ## What's in here
 
 | Folder | What it does |
