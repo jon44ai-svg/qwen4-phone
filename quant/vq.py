@@ -88,8 +88,7 @@ def weighted_kmeans(V, Wt, K, iters, init=None, seed=0):
         C = init.clone()
     for it in range(iters):
         a = assign(V, Wt, C)
-        num = torch.zeros(K, d, device=dev).index_add_(0, a, Wt * V)
-        den = torch.zeros(K, d, device=dev).index_add_(0, a, Wt)
+        num, den = seg_sums(a, K, Wt * V, Wt)
         empty = den.sum(1) == 0
         C = torch.where(den > 0, num / den.clamp_min(1e-30), C)
         if empty.any():  # re-seed dead codewords on worst-served points
@@ -97,6 +96,22 @@ def weighted_kmeans(V, Wt, K, iters, init=None, seed=0):
             far = torch.topk(r, int(empty.sum())).indices
             C[empty] = V[far]
     return C
+
+
+def seg_sums(a, K, *xs):
+    """Per-codeword sums of each x (N,d) over assignment a (N,). Deterministic at index_add_ speed: the sums run in
+    int64 fixed point (integer atomics are order-independent; float atomics made the encoder give different bytes
+    on every run). Scale puts max|x| at 2^62/N so no sum can overflow; resolution stays far below fp32's."""
+    out = []
+    n = max(int(a.shape[0]), 1)
+    for x in xs:
+        m = float(x.abs().max()) if x.numel() else 0.0
+        if m == 0.0:
+            out.append(torch.zeros(K, x.shape[1], device=dev)); continue
+        sc = 2.0 ** (62 - n.bit_length()) / m
+        q = torch.round(x.double() * sc).long()
+        out.append((torch.zeros(K, x.shape[1], dtype=torch.long, device=dev).index_add_(0, a, q).double() / sc).float())
+    return out
 
 
 def assign(V, Wt, C, chunk=1 << 17):
