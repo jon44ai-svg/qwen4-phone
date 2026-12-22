@@ -139,7 +139,11 @@ int gguf_arr_u64(const GGUF *g, const char *key, uint64_t *out, int max) {
 // file's page cache (the arena holds the weights), and turn off readahead so lookups fault in single pages.
 void gguf_release(GGUF *g) {
     if (!g->map) return;
-    madvise(g->map, g->size, MADV_DONTNEED);
-    posix_fadvise(g->fd, 0, 0, POSIX_FADV_DONTNEED);
+    // NORD_KEEP_CACHE=1 (realme A/B 2026-12-22): keep whatever load/prefill faulted in;
+    // on a 12GB phone the drop may cost more re-faults than the cache it frees. Default unchanged.
+    if (!getenv("NORD_KEEP_CACHE")) {
+        madvise(g->map, g->size, MADV_DONTNEED);
+        posix_fadvise(g->fd, 0, 0, POSIX_FADV_DONTNEED);
+    }
     madvise(g->map, g->size, MADV_RANDOM);
 }
