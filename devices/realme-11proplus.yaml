@@ -1,0 +1,28 @@
+# Hand-written from the owner's Termux output (2026-12-20) + spec sheet; verify with termux/probe.sh.
+# realme 11 Pro+ 5G, Dimensity 7050: cpu0-5 = Cortex-A55 @2.0 GHz, cpu6-7 = Cortex-A78 @2.6 GHz.
+# 12 GB LPDDR4X (~17.1 GB/s peak), UFS 3.1, Mali-G68 MC4 (unused: CPU-only build), no FEAT_I8MM, asimddp present.
+id: realme-11proplus
+model: realme 11 Pro+ 5G
+soc: Dimensity 7050
+android: unknown
+adb_serial: none
+wifi_ip: none
+tailscale_ip: none
+root: no
+ram_kb: 11829296
+hugepages: {total: 0, size_kb: 0}
+data_free_gb: unknown
+storage_read_mbs: unknown
+isa: armv8.2-a+dotprod+fp16
+cpu_parts: [0xd05, 0xd05, 0xd05, 0xd05, 0xd05, 0xd05, 0xd41, 0xd41]
+cores:   # id max_khz
+  - [0, 2000000]
+  - [1, 2000000]
+  - [2, 2000000]
+  - [3, 2000000]
+  - [4, 2000000]
+  - [5, 2000000]
+  - [6, 2600000]
+  - [7, 2600000]
+skin_sensor: none
+notes: [termux-no-root, no-tmp-dir, run-scripts-with-bash]
