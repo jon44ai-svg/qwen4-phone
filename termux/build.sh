@@ -11,6 +11,6 @@ make nord-termux MTUNE="${MTUNE:-cortex-a55}"
 ls -la nord-termux
 echo "-- smoke: pool + kernels (no model needed) --"
 POOLTEST=1 ./nord-termux --cpus 6,7,0,1,2,3
-echo "KBENCH fmt12=Q8S fmt13=Q4S fmt11=NVQ2 (single thread, cpu6):"
-for fmt in 12 13 11; do KBENCH=$fmt taskset -c 6 ./nord-termux --cpus 6 2>/dev/null || KBENCH=$fmt ./nord-termux --cpus 6; done
+echo "KBENCH 12=Q8S 13=Q4S (single thread, cpu6; prints the internal fmt id):"
+for fmt in 12 13; do KBENCH=$fmt taskset -c 6 ./nord-termux --cpus 6 2>/dev/null || KBENCH=$fmt ./nord-termux --cpus 6; done
 echo "build ok: engine/nord/nord-termux"

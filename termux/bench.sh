@@ -1,11 +1,12 @@
-# First bench on the realme: conservative RAM (hot=160, ctx=8192), top-4 and top-8, log exported for Quill.
-# Run from the repo root after build.sh + fetch-pack.sh:  bash termux/bench.sh
-# Overrides: HOT=192 CTX=8192 TOPK="4 8" NGEN=128 bash termux/bench.sh
+# First bench on the realme: conservative RAM (hot=96, ctx=8192), top-4 and top-8, log exported for Quill.
+# MemAvailable probed at only 4.4 GB (2026-12-22) with 7.9 GB zram, so start low and ladder up:
+#   HOT=96 bash termux/bench.sh ; HOT=128 ... ; HOT=160 ...  (watch swap/majflt in the log)
+# Run from the repo root after build.sh + fetch-pack.sh. Overrides: CTX TOPK NGEN.
 set -u
 cd "$(dirname "$0")/.."
 PACK="$HOME/qwen4-pack"
 BIN="$PWD/engine/nord/nord-termux"
-HOT="${HOT:-160}"; CTX="${CTX:-8192}"; NGEN="${NGEN:-128}"
+HOT="${HOT:-96}"; CTX="${CTX:-8192}"; NGEN="${NGEN:-128}"
 LOG="$HOME/qwen4-bench-$(date +%Y%m%d-%H%M%S).log"
 # prompt = token ids file; engine/chat has the tokenizer side, for a pure speed bench any ids work.
 # Use a short repeated code-ish id sequence if no prompt file is given.
