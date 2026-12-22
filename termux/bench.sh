@@ -2,6 +2,7 @@
 # Run from repo root after build.sh + fetch-pack.sh:
 #   bash termux/bench.sh                 # single run (HOT=64 TOPK=4 NGEN=128 default)
 #   LADDER=1 bash termux/bench.sh        # full ladder, ~15-25 min, plugged in, case off
+#   LADDER=2 bash termux/bench.sh        # hot16/24/32 + mlock/keep-cache/ctx4096 A/B, ~12 min
 # Overrides: HOT CTX TOPK NGEN PROMPT FORCE=1 COOLDOWN=20
 #
 # 2026-12-22 measured (top-4, code prompt 251 tok, ngen 128): hot64 decode 5.06 tok/s
@@ -60,12 +61,12 @@ run_one() { # hot topk ngen prompt label
   fi
   if [ "$(temp_c)" -ge 43 ]; then echo "hot battery, cooling 60s..." | tee -a "$LOG"; sleep 60; fi
   out="$HOME/.qwen4-bench-last.txt"
-  ( cd "$PACK" && NORD_TOPK=$topk NORD_COLDLAST=1 NORD_PREFILL_CPUS=4,5 \
+  ( cd "$PACK" && env NORD_TOPK=$topk NORD_COLDLAST=1 NORD_PREFILL_CPUS=4,5 ${RUN_ENV:-} \
       "$BIN" -m trunk-slim.gguf \
       --experts qwen4-experts-nvq2-v3hi.nvq --nvq-rank nvq-rank-chat.bin --nvq-hot "$hot" \
       --mtp nord-mtp-h4s300.gguf --mtp-experts mtp2-exp-q2r.gguf \
       --dense router-e256.gguf,d4-hc.gguf,d-qkv-iq4.gguf,dense-qkv.gguf \
-      --vocab nord-draft-vocab.bin --cpus 6,7,0,1,2,3 --batch 64 --ctx "$CTX" --stop 248046 \
+      --vocab nord-draft-vocab.bin --cpus 6,7,0,1,2,3 --batch 64 --ctx "${RUN_CTX:-$CTX}" --stop 248046 \
       --prompt "$prompt" --bench "$ngen" --sweep 0:10:1:0:0.9 ) > "$out" 2>&1
   local rc=$?
   cat "$out" >> "$LOG"; grep -E "prefill|tok in|exit" "$out" || tail -5 "$out"
@@ -83,7 +84,18 @@ run_one() { # hot topk ngen prompt label
 echo "qwen4 bench $(date) ctx=$CTX log=$LOG summary=$SUMMARY" | tee -a "$LOG"
 grep -E "MemTotal|MemAvailable|SwapFree" /proc/meminfo | tee -a "$LOG"
 
-if [ "${LADDER:-0}" = 1 ]; then
+if [ "${LADDER:-0}" = 2 ]; then
+  # 2026-12-22 ladder: hot32 best (7.96, ngen256 8.23), smaller arena wins.
+  # Probe below 32, retest 32, then residency A/Bs at 32. Same guards.
+  run_one 32 4 128 "$PROMPT" "warm32" || true
+  run_one 16 4 128 "$PROMPT" "hot16" || true
+  run_one 24 4 128 "$PROMPT" "hot24" || true
+  run_one 32 4 128 "$PROMPT" "hot32-retest" || true
+  RUN_ENV="NORD_MLOCK=1" run_one 32 4 128 "$PROMPT" "hot32-mlock" || true
+  RUN_ENV="NORD_KEEP_CACHE=1" run_one 32 4 128 "$PROMPT" "hot32-keepcache" || true
+  RUN_CTX=4096 run_one 24 4 256 "$PROMPT" "hot24-ctx4k-ngen256" || true
+  run_one 24 4 128 "$SHORT_PROMPT" "hot24-shortprompt" || true
+elif [ "${LADDER:-0}" = 1 ]; then
   best_hot=64; best_decode=0
   # warm repeat of the known-best first (page cache), then probe down/around
   for spec in "64 warm64a" "64 warm64b" "32 hot32" "48 hot48" "80 hot80" "96 hot96"; do
