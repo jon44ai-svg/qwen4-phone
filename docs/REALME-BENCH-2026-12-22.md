@@ -44,3 +44,18 @@ battery optimisation for Termux), smaller ctx, `MADV_RANDOM`/readahead tuning fo
 file, mlock trunk, entropy-coded experts (see Betelgeuse/Pulsar note), adaptive top-k.
 30 tok/s remains out of reach for this stack as-is; ~6–8 top-4 / ~5–6 top-8 is the
 realistic near-term band if thrash is tamed.
+
+## Ladder run 2026-12-22 20:05-20:18 IST (Jon logs)
+- hot32 top4 code ngen128: prefill 11.67 decode 7.96, 91.3 majflt/tok, cold 201.8/tok
+- hot48: 12.74/7.44, 43.1 majflt/tok; hot80: 10.36/6.94, 403/tok; hot64: 10.10/6.44 and 13.69/5.81; hot96 skipped (avail)
+- best ngen256 hot32: prefill 13.88 decode 8.23, 7.3 majflt/tok, MTP 91%, 4.57 tok/pass
+- top8 hot32: 10.22/5.69, cold 406/tok. Short prompt hot32 top4: 11.90/5.65, MTP acceptance 68% (vs 92% code), 2.06 tok/pass
+- Verdict: smaller arena wins; next probe hot16/24 and cold-expert prefetch/residency, not bigger hot.
+
+## Next: LADDER=2 (prepared 2026-12-22)
+`git pull && bash termux/build.sh && LADDER=2 bash termux/bench.sh` (~12 min)
+warm32, hot16, hot24, hot32-retest, hot32+NORD_MLOCK=1, hot32+NORD_KEEP_CACHE=1
+(new env-gated A/B: skip gguf_release DONTNEED cache drop; default unchanged),
+hot24 ctx4096 ngen256, hot24 short prompt. Engine already had cold-expert
+MADV_WILLNEED prefetch, MADV_RANDOM on released mappings, optional anon mlock;
+no other residency change was clearly safe without phone testing.
