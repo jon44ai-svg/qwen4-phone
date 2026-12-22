@@ -10,6 +10,12 @@ double nord_gdn_sub[4];   // conv, recurrence, norm (seconds, summed)
 #include <string.h>
 #include <sys/mman.h>
 
+// Termux/bionic headers hide aligned_alloc below Android API 28; posix_memalign is always there.
+static inline void *nord_aligned_alloc(size_t align, size_t n) {
+    void *p = NULL; return posix_memalign(&p, align, n) ? NULL : p;
+}
+#define aligned_alloc nord_aligned_alloc
+
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
