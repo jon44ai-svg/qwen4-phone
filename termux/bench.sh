@@ -15,10 +15,26 @@ LOG="$HOME/qwen4-bench-$(date +%Y%m%d-%H%M%S).log"
 # router traffic meaningless vs upstream's code numbers. Absolute path: we cd into the pack.
 PROMPT="${PROMPT:-$ROOT/phone/prof/p_code1.tok}"
 [ -f "$PROMPT" ] || { echo "prompt file not found: $PROMPT (clone the fork, the zip kit lacks phone/prof)"; exit 1; }
+# Preflight: never bench a partial pack. A reboot mid-download kills aria2 and leaves
+# truncated files (plus .aria2 control files); mmap'ing those crashes or, worse, benches garbage.
+[ -x "$BIN" ] || { echo "engine not built: $BIN (run bash termux/build.sh)"; exit 1; }
+for f in trunk-slim.gguf qwen4-experts-nvq2-v3hi.nvq nvq-rank-chat.bin nord-mtp-h4s300.gguf \
+         mtp2-exp-q2r.gguf router-e256.gguf d4-hc.gguf d-qkv-iq4.gguf dense-qkv.gguf \
+         nord-draft-vocab.bin; do
+  [ -s "$PACK/$f" ] || { echo "pack incomplete: $PACK/$f missing/empty - run bash termux/fetch-pack.sh"; exit 1; }
+done
+for c in "$PACK"/*.aria2; do
+  [ -e "$c" ] && { echo "pack download unfinished ($c) - rerun bash termux/fetch-pack.sh, it resumes"; exit 1; }
+done
 AVAIL_KB=$(awk '/MemAvailable/{print $2}' /proc/meminfo)
-NEED_KB=$(( 1200000 + HOT * 33730 + CTX * 28 + 1000000 ))
-echo "MemAvailable $((AVAIL_KB/1024)) MB, estimated need incl. 1 GB headroom $((NEED_KB/1024)) MB (hot=$HOT ctx=$CTX)"
-[ "$AVAIL_KB" -lt "$NEED_KB" ] && echo "WARNING: below estimate - close apps / reboot, or lower HOT. Continuing anyway."
+RESIDENT_KB=$(( 1200000 + HOT * 33730 + CTX * 28 ))
+NEED_KB=$(( RESIDENT_KB + 1000000 ))
+echo "MemAvailable $((AVAIL_KB/1024)) MB, estimated resident $((RESIDENT_KB/1024)) MB, with 1 GB headroom $((NEED_KB/1024)) MB (hot=$HOT ctx=$CTX)"
+if [ "$AVAIL_KB" -lt "$RESIDENT_KB" ] && [ "${FORCE:-0}" != 1 ]; then
+  echo "ABORT: MemAvailable below estimated resident - reboot / close apps, or lower HOT (FORCE=1 overrides)."
+  exit 1
+fi
+[ "$AVAIL_KB" -lt "$NEED_KB" ] && echo "WARNING: under 1 GB headroom - LMKD/swap risk. Continuing."
 {
   echo "== qwen4 bench $(date) hot=$HOT ctx=$CTX ngen=$NGEN prompt=$PROMPT =="
   grep -E "MemTotal|MemAvailable|SwapFree" /proc/meminfo
