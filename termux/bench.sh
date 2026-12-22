@@ -1,21 +1,28 @@
-# First bench on the realme: conservative RAM (hot=96, ctx=8192), top-4 and top-8, log exported for Quill.
-# MemAvailable probed at only 4.4 GB (2026-12-22) with 7.9 GB zram, so start low and ladder up:
-#   HOT=96 bash termux/bench.sh ; HOT=128 ... ; HOT=160 ...  (watch swap/majflt in the log)
-# Run from the repo root after build.sh + fetch-pack.sh. Overrides: CTX TOPK NGEN.
+# Bench on the realme: real upstream code prompt, conservative RAM, log exported for Quill.
+# MemAvailable probed at only 4.4 GB (2026-12-22) with 7.9 GB zram. Resident estimate without
+# hugepages: ~1.2 GB fixed + HOT*0.034 GB + ctx*28 KB. Ladder up only with ~1 GB headroom:
+#   HOT=64 (needs ~4.6 GB avail) -> 96 (~5.7) -> 128 (~6.7) -> 160 (~7.8) -> 192 (~8.9)
+# Run from the repo root after build.sh + fetch-pack.sh:  bash termux/bench.sh
+# Overrides: HOT CTX TOPK NGEN PROMPT. Default TOPK=4 only (top-8 back-to-back cooks the phone).
 set -u
 cd "$(dirname "$0")/.."
+ROOT="$PWD"
 PACK="$HOME/qwen4-pack"
-BIN="$PWD/engine/nord/nord-termux"
-HOT="${HOT:-96}"; CTX="${CTX:-8192}"; NGEN="${NGEN:-128}"
+BIN="$ROOT/engine/nord/nord-termux"
+HOT="${HOT:-64}"; CTX="${CTX:-8192}"; NGEN="${NGEN:-128}"
 LOG="$HOME/qwen4-bench-$(date +%Y%m%d-%H%M%S).log"
-# prompt = token ids file; engine/chat has the tokenizer side, for a pure speed bench any ids work.
-# Use a short repeated code-ish id sequence if no prompt file is given.
-PROMPT="${PROMPT:-$HOME/qwen4-prompt.txt}"
-[ -f "$PROMPT" ] || python3 -c "print(' '.join(str(1000+i%5000) for i in range(128)))" > "$PROMPT"
+# Real code prompt from upstream (token ids). Random ids would make MTP acceptance and
+# router traffic meaningless vs upstream's code numbers. Absolute path: we cd into the pack.
+PROMPT="${PROMPT:-$ROOT/phone/prof/p_code1.tok}"
+[ -f "$PROMPT" ] || { echo "prompt file not found: $PROMPT (clone the fork, the zip kit lacks phone/prof)"; exit 1; }
+AVAIL_KB=$(awk '/MemAvailable/{print $2}' /proc/meminfo)
+NEED_KB=$(( 1200000 + HOT * 33730 + CTX * 28 + 1000000 ))
+echo "MemAvailable $((AVAIL_KB/1024)) MB, estimated need incl. 1 GB headroom $((NEED_KB/1024)) MB (hot=$HOT ctx=$CTX)"
+[ "$AVAIL_KB" -lt "$NEED_KB" ] && echo "WARNING: below estimate - close apps / reboot, or lower HOT. Continuing anyway."
 {
-  echo "== qwen4 bench $(date) hot=$HOT ctx=$CTX ngen=$NGEN =="
-  grep -E "MemTotal|MemAvailable" /proc/meminfo
-  for topk in ${TOPK:-4 8}; do
+  echo "== qwen4 bench $(date) hot=$HOT ctx=$CTX ngen=$NGEN prompt=$PROMPT =="
+  grep -E "MemTotal|MemAvailable|SwapFree" /proc/meminfo
+  for topk in ${TOPK:-4}; do
     echo "-- NORD_TOPK=$topk --"
     cd "$PACK" && NORD_TOPK=$topk NORD_COLDLAST=1 NORD_PREFILL_CPUS=4,5 \
       "$BIN" -m trunk-slim.gguf \
@@ -25,7 +32,7 @@ PROMPT="${PROMPT:-$HOME/qwen4-prompt.txt}"
       --vocab nord-draft-vocab.bin --cpus 6,7,0,1,2,3 --batch 64 --ctx "$CTX" --stop 248046 \
       --prompt "$PROMPT" --bench "$NGEN" --sweep 0:10:1:0:0.9 2>&1
     echo "exit=$?"
-    grep -E "MemAvailable" /proc/meminfo
+    grep -E "MemAvailable|SwapFree" /proc/meminfo
   done
 } | tee "$LOG"
 echo "log saved to $LOG"
